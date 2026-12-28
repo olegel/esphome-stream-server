@@ -2,7 +2,6 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import uart
 from esphome.const import CONF_ID, CONF_PORT, CONF_BUFFER_SIZE
-from esphome.util import parse_esphome_version
 
 # ESPHome doesn't know the Stream abstraction yet, so hardcode to use a UART for now.
 
@@ -29,7 +28,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(StreamServerComponent),
             cv.Optional(CONF_PORT, default=6638): cv.port,
             cv.Optional(CONF_BUFFER_SIZE, default=128): cv.All(
-                cv.positive_int, validate_buffer_size
+                cv.int_range(min=1), validate_buffer_size
             ),
         }
     )
@@ -46,6 +45,6 @@ async def to_code(config):
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
 
-    esphome_version = parse_esphome_version()
-    if (2025, 12, 0) <= esphome_version < (2026, 3, 0):
+    # Only older UART implementations need an explicit wake-up request.
+    if hasattr(uart, "request_wake_loop_on_rx"):
         uart.request_wake_loop_on_rx()

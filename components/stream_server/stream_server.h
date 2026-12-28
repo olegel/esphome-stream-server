@@ -66,10 +66,10 @@ protected:
     size_t buf_size_;
 
 #ifdef USE_BINARY_SENSOR
-    esphome::binary_sensor::BinarySensor *connected_sensor_;
+    esphome::binary_sensor::BinarySensor *connected_sensor_{nullptr};
 #endif
 #ifdef USE_SENSOR
-    esphome::sensor::Sensor *connection_count_sensor_;
+    esphome::sensor::Sensor *connection_count_sensor_{nullptr};
 #endif
 
     std::unique_ptr<uint8_t[]> buf_{};
@@ -77,10 +77,10 @@ protected:
     size_t buf_tail_{0};
 
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
-    esphome::socket::ListenSocket *socket_{nullptr};
+    std::unique_ptr<esphome::socket::ListenSocket> socket_{};
 #else
     std::unique_ptr<esphome::socket::Socket> socket_{};
-#endif 
+#endif
 
     std::vector<Client> clients_{};
 };

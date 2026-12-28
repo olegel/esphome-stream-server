@@ -5,8 +5,10 @@
 #include "esphome/core/util.h"
 #include "esphome/core/version.h"
 
-#include "esphome/components/network/util.h"
 #include "esphome/components/socket/socket.h"
+
+#include <algorithm>
+#include <new>
 
 static const char *TAG = "stream_server";
 
@@ -15,8 +17,12 @@ using namespace esphome;
 void StreamServerComponent::setup() {
     ESP_LOGCONFIG(TAG, "Setting up stream server...");
 
-    // The make_unique() wrapper doesn't like arrays, so initialize the unique_ptr directly.
-    this->buf_ = std::unique_ptr<uint8_t[]>{new uint8_t[this->buf_size_]};
+    this->buf_.reset(new (std::nothrow) uint8_t[this->buf_size_]);
+    if (!this->buf_) {
+        ESP_LOGE(TAG, "Cannot allocate stream buffer");
+        this->mark_failed();
+        return;
+    }
 
     struct sockaddr_storage bind_addr;
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2023, 4, 0)
@@ -25,20 +31,45 @@ void StreamServerComponent::setup() {
     socklen_t bind_addrlen = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr), htons(this->port_));
 #endif
 
-#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)    
-    this->socket_ = socket::socket_ip_loop_monitored(SOCK_STREAM, PF_INET).release();    
-#else
-    this->socket_ = socket::socket_ip(SOCK_STREAM, PF_INET);
-#endif 
-      
-    this->socket_->setblocking(false);
-    this->socket_->bind(reinterpret_cast<struct sockaddr *>(&bind_addr), bind_addrlen);
-    this->socket_->listen(8);
+    if (bind_addrlen == 0) {
+        ESP_LOGE(TAG, "Cannot prepare address for port %u", this->port_);
+        this->mark_failed();
+        return;
+    }
 
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
+    auto listener = socket::socket_ip_loop_monitored(SOCK_STREAM, 0);
+#else
+    auto listener = socket::socket_ip(SOCK_STREAM, 0);
+#endif
+    if (!listener) {
+        ESP_LOGE(TAG, "Cannot create TCP socket: errno %d", errno);
+        this->mark_failed();
+        return;
+    }
+    if (listener->setblocking(false) != 0) {
+        ESP_LOGE(TAG, "Cannot set nonblocking mode: errno %d", errno);
+        this->mark_failed();
+        return;
+    }
+    if (listener->bind(reinterpret_cast<struct sockaddr *>(&bind_addr), bind_addrlen) != 0) {
+        ESP_LOGE(TAG, "Cannot bind port %u: errno %d", this->port_, errno);
+        this->mark_failed();
+        return;
+    }
+    if (listener->listen(8) != 0) {
+        ESP_LOGE(TAG, "Cannot listen on port %u: errno %d", this->port_, errno);
+        this->mark_failed();
+        return;
+    }
+
+    this->socket_ = std::move(listener);
     this->publish_sensor();
 }
 
 void StreamServerComponent::loop() {
+    if (!this->socket_)
+        return;
     this->accept();
     this->read();
     this->flush();
@@ -47,12 +78,7 @@ void StreamServerComponent::loop() {
 }
 
 void StreamServerComponent::dump_config() {
-    ESP_LOGCONFIG(TAG, "Stream Server:");
-#if ESPHOME_VERSION_CODE >= VERSION_CODE(2025, 11, 0)
-    ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address(), this->port_);
-#else
-    ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address().c_str(), this->port_);
-#endif
+    ESP_LOGCONFIG(TAG, "Stream Server:\n  TCP port: %u", this->port_);
 #ifdef USE_BINARY_SENSOR
     LOG_BINARY_SENSOR("  ", "Connected:", this->connected_sensor_);
 #endif
@@ -62,10 +88,7 @@ void StreamServerComponent::dump_config() {
 }
 
 void StreamServerComponent::on_shutdown() {
-#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
-    delete this->socket_;
-    this->socket_ = nullptr;    
-#endif 
+    this->socket_.reset();
 
     for (const Client &client : this->clients_)
         client.socket->shutdown(SHUT_RDWR);
@@ -89,18 +112,21 @@ void StreamServerComponent::accept() {
     if (!socket)
         return;
 
-    socket->setblocking(false);
+    if (socket->setblocking(false) != 0) {
+        ESP_LOGW(TAG, "Cannot set client nonblocking mode: errno %d", errno);
+        return;
+    }
 
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 1, 0)
-    std::string identifier = std::string{esphome::socket::SOCKADDR_STR_LEN, 0};
-    auto identifier_span = std::span<char, esphome::socket::SOCKADDR_STR_LEN>(identifier.data(), identifier.size());
-    identifier.resize(socket->getpeername_to(identifier_span));
+    char peer[socket::SOCKADDR_STR_LEN];
+    const size_t length = socket->getpeername_to(peer);
+    std::string identifier(peer, length);
 #else
     std::string identifier = socket->getpeername();
 #endif
 
-    this->clients_.emplace_back(std::move(socket), identifier, this->buf_head_);
     ESP_LOGD(TAG, "New client connected from %s", identifier.c_str());
+    this->clients_.emplace_back(std::move(socket), std::move(identifier), this->buf_head_);
     this->publish_sensor();
 }
 
@@ -127,7 +153,8 @@ void StreamServerComponent::read() {
             free = std::min<size_t>(available, this->buf_size_);
             this->buf_tail_ += free;
             for (Client &client : this->clients_) {
-                if (client.position < this->buf_tail_) {
+                // Compare distances so wrapping size_t counters remain valid.
+                if (this->buf_head_ - client.position > this->buf_head_ - this->buf_tail_) {
                     ESP_LOGW(TAG, "Dropped %u pending bytes for client %s", this->buf_tail_ - client.position, client.identifier.c_str());
                     client.position = this->buf_tail_;
                 }
@@ -136,7 +163,10 @@ void StreamServerComponent::read() {
 
         // Fill all available contiguous space in the ring buffer.
         len = std::min<size_t>(available, std::min<size_t>(this->buf_ahead(this->buf_head_), free));
-        this->stream_->read_array(&this->buf_[this->buf_index(this->buf_head_)], len);
+        if (!this->stream_->read_array(&this->buf_[this->buf_index(this->buf_head_)], len)) {
+            ESP_LOGW(TAG, "UART read failed");
+            return;
+        }
         this->buf_head_ += len;
     }
 }
@@ -161,13 +191,16 @@ void StreamServerComponent::flush() {
             ESP_LOGD(TAG, "Client %s disconnected", client.identifier.c_str());
             client.disconnected = true;
             continue;  // don't consider this client when calculating the tail position
-        } else if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            // Expected if the (TCP) transmit buffer is full, nothing to do.
+        } else if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+            // Retry on the next loop.
         } else {
             ESP_LOGE(TAG, "Failed to write to client %s with error %d!", client.identifier.c_str(), errno);
+            client.disconnected = true;
+            continue;
         }
 
-        this->buf_tail_ = std::min(this->buf_tail_, client.position);
+        if (this->buf_head_ - client.position > this->buf_head_ - this->buf_tail_)
+            this->buf_tail_ = client.position;
     }
 }
 
@@ -184,13 +217,14 @@ void StreamServerComponent::write() {
         if (read == 0 || errno == ECONNRESET) {
             ESP_LOGD(TAG, "Client %s disconnected", client.identifier.c_str());
             client.disconnected = true;
-        } else if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            // Expected if the (TCP) receive buffer is empty, nothing to do.
+        } else if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+            // Retry on the next loop.
         } else {
             ESP_LOGW(TAG, "Failed to read from client %s with error %d!", client.identifier.c_str(), errno);
+            client.disconnected = true;
         }
     }
 }
 
 StreamServerComponent::Client::Client(std::unique_ptr<esphome::socket::Socket> socket, std::string identifier, size_t position)
-    : socket(std::move(socket)), identifier{identifier}, position{position} {}
+    : socket(std::move(socket)), identifier{std::move(identifier)}, position{position} {}
